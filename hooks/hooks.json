@@ -1,0 +1,16 @@
+{
+  "modules": ["./register.tsx"],
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec /usr/bin/python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/wait.py\"",
+            "timeout": 86400
+          }
+        ]
+      }
+    ]
+  }
+}
