@@ -1,6 +1,6 @@
 {
   "name": "approvals",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shows permission checks from your other Claude Code sessions above the message box, with Allow and Deny.",
   "author": { "name": "abhilashkusuma52", "url": "https://github.com/abhilashkusuma52" },
   "homepage": "https://github.com/abhilashkusuma52/approval-strip",

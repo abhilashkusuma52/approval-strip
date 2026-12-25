@@ -72,30 +72,70 @@ class Locked(unittest.TestCase):
 
 
 class Waiting(unittest.TestCase):
+    """Runs the script as Claude Code does, beside a made-up session."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.folder = Path(self.dir.name) / ".claude" / "approvals"
+        self.home = Path(self.dir.name)
+        self.folder = self.home / ".claude" / "approvals"
+        self.session = self.home / ".claude" / "sessions" / "77.json"
+        self.session.parent.mkdir(parents=True)
+        self.transcript = self.home / "s1.jsonl"
+        self.hooks = []
+        self.status("waiting")
 
     def tearDown(self):
+        for hook in self.hooks:
+            if hook.poll() is None:
+                hook.kill()
+            hook.wait()
+            hook.stdout.close()
         self.dir.cleanup()
 
-    def start(self, tool="Bash", tool_input=None, attended="1"):
+    def status(self, status, ago=0):
+        row = {
+            "name": "Fix login",
+            "cwd": "/x/webshop",
+            "status": status,
+            "statusUpdatedAt": (time.time() - ago) * 1000,
+        }
+        self.session.write_text(json.dumps(row))
+
+    def row(self, path=None, **block):
+        path = path or self.transcript
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps({"message": {"content": [block]}}) + "\n")
+
+    def call(self, id, command="git push", path=None):
+        row = {"type": "tool_use", "id": id, "name": "Bash"}
+        self.row(path, input={"command": command}, **row)
+
+    def result(self, id, path=None):
+        self.row(path, type="tool_result", tool_use_id=id)
+
+    def start(self, tool="Bash", tool_input=None, attended="1", **more):
         hook = subprocess.Popen(
             ["/usr/bin/python3", "-I", str(HOOK)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
-            env={"HOME": self.dir.name, "CLAUDE_CODE_SESSION_ATTENDED": attended},
-        )
-        json.dump(
-            {
-                "session_id": "s1",
-                "cwd": "/x/demo",
-                "tool_name": tool,
-                "tool_input": tool_input or {"command": "git push"},
+            env={
+                "HOME": self.dir.name,
+                "CLAUDE_CODE_SESSION_ATTENDED": attended,
+                "CLAUDE_PID": "77",
             },
-            hook.stdin,
         )
+        self.hooks.append(hook)
+        call = {
+            "session_id": "s1",
+            "cwd": "/x/demo",
+            "transcript_path": str(self.transcript),
+            "permission_mode": "default",
+            "tool_name": tool,
+            "tool_input": tool_input or {"command": "git push"},
+        }
+        json.dump({**call, **more}, hook.stdin)
         hook.stdin.close()
         return hook
 
@@ -111,12 +151,18 @@ class Waiting(unittest.TestCase):
         path = self.folder / (ask["id"] + ".answer.json")
         path.write_text(json.dumps(answer))
 
-    def finish(self, hook):
+    def finish(self, hook, within=5):
+        """The decision, once the script ended by itself and cleaned up."""
+        hook.wait(within)
         out = hook.stdout.read()
-        hook.stdout.close()
-        hook.wait(5)
         self.assertEqual(list(self.folder.glob("*")), [])
         return json.loads(out)["hookSpecificOutput"]["decision"] if out else None
+
+    def assert_waits(self, hook):
+        time.sleep(1.8)
+        self.assertIsNone(hook.poll())
+
+    # Answers
 
     def test_allow_and_deny(self):
         for behavior in ("allow", "deny"):
@@ -129,9 +175,8 @@ class Waiting(unittest.TestCase):
         hook = self.start(**start)
         ask = self.ask()
         self.reply(ask, behavior="allow", text=ask["text"] if start else "other")
-        time.sleep(1.5)
-        self.assertIsNone(hook.poll())
-        hook.terminate()  # As Claude Code does when the prompt was answered.
+        self.assert_waits(hook)
+        hook.terminate()  # As Claude Code may when the prompt was answered.
         self.assertIsNone(self.finish(hook))
 
     def test_answer_for_another_text_is_ignored(self):
@@ -144,12 +189,87 @@ class Waiting(unittest.TestCase):
     def test_forged_answer_to_a_locked_check_is_ignored(self):
         self.stays_waiting(tool_input={"command": "supabase db push"})
 
-    def test_background_run_is_left_alone(self):
-        hook = self.start(attended="0")
-        self.assertEqual(hook.stdout.read(), "")
-        hook.stdout.close()
-        self.assertEqual(hook.wait(5), 0)
+    # Offered only while a prompt is up
+
+    def not_offered(self, **start):
+        hook = self.start(**start)
+        self.assertIsNone(self.finish(hook))
         self.assertFalse(self.folder.exists())
+
+    def test_no_prompt_never_holds_the_call(self):
+        self.status("busy")
+        self.not_offered(agent_id="a1", permission_mode="auto")
+
+    def test_no_session_record_never_holds_the_call(self):
+        self.session.unlink()
+        self.not_offered()
+
+    def test_held_call_beside_another_prompt(self):
+        self.status("waiting", ago=60)
+        self.not_offered(agent_id="a1", permission_mode="auto")
+
+    def test_second_prompt_in_default_mode_is_offered(self):
+        self.status("waiting", ago=60)
+        self.assert_waits(self.start(agent_id="a1"))
+        self.assertEqual(self.ask()["session"], "Fix login (webshop), a helper")
+
+    def test_prompt_that_comes_up_late(self):
+        self.status("busy")
+        hook = self.start(permission_mode="auto")
+        time.sleep(1)
+        self.status("waiting")
+        self.ask()
+        self.assert_waits(hook)
+
+    def test_background_run_is_left_alone(self):
+        self.not_offered(attended="0")
+
+    # Withdrawn once there is nothing to answer
+
+    def test_prompt_gone(self):
+        for status in ("busy", "idle"):
+            self.status("waiting")
+            hook = self.start()
+            self.ask()
+            self.status(status)
+            self.assertIsNone(self.finish(hook, 3))
+
+    def test_session_record_gone(self):
+        hook = self.start()
+        self.ask()
+        self.session.unlink()
+        self.assertIsNone(self.finish(hook, 3))
+
+    def test_short_gap_between_two_prompts(self):
+        hook = self.start()
+        self.ask()
+        self.status("busy")
+        time.sleep(0.3)
+        self.status("waiting")
+        self.assert_waits(hook)
+
+    def test_result_while_another_prompt_is_up(self):
+        helper = self.home / "s1" / "subagents" / "agent-a1.jsonl"
+        for path, more in ((None, {}), (helper, {"agent_id": "a1"})):
+            self.call("t1", path=path)
+            self.result("t1", path)  # The same call, done earlier.
+            self.call("t2", path=path)
+            hook = self.start(**more)
+            self.ask()
+            self.call("t3", "git pull", path)
+            self.result("t3", path)
+            self.assert_waits(hook)
+            self.result("t2", path)
+            self.assertIsNone(self.finish(hook, 3))
+
+    def test_leftovers_are_swept(self):
+        self.folder.mkdir()
+        old = self.folder / "old.answer.json"
+        old.write_text("{}")
+        os.utime(old, (0, 0))
+        self.start()
+        self.ask()
+        self.assertFalse(old.exists())
 
 
 if __name__ == "__main__":

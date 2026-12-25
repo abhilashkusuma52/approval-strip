@@ -45,6 +45,11 @@ These are shown, but can only be allowed in their own session:
 - questions and plans
 - commands over 30,000 characters
 
+A check is offered only while its prompt is on screen in its own session, and
+leaves the strip about a second after it is answered there. Outside the default
+permission mode, a check that comes up while another prompt is already waiting
+in the same session is not offered: answer it in its own session.
+
 Background runs with nobody attending are left alone. Sessions on other
 machines and in the cloud are not covered.
 
@@ -61,7 +66,10 @@ another way can get past it, as it can get past the rule itself.
 ## How it works
 
 - `hooks/wait.py` runs as a `PermissionRequest` hook in the session that needs
-  a permission. It writes the check to the folder and waits for an answer.
+  a permission. It writes the check to the folder and waits for an answer. It
+  reads the session's state from `~/.claude/sessions/`, which Claude Code keeps
+  for itself: a version that changes it could leave the strip empty, never a
+  call stuck.
 - `hooks/register.tsx` draws the strip in every other session.
 
 ## Tests

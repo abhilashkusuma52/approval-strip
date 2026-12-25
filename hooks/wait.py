@@ -1,7 +1,7 @@
 """Offers one permission check to the other sessions and waits for an answer.
 
-Claude Code runs this beside the normal prompt; whichever answers first wins,
-and Claude Code stops this script when the normal prompt was answered.
+Claude Code runs this beside the normal prompt; whichever answers first wins.
+It offers a check only while that prompt is on screen, and ends with it.
 
 It writes ~/.claude/approvals/<id>.ask.json and waits for <id>.answer.json.
 Checks on the managed "ask" list, questions and huge commands are shown
@@ -18,6 +18,7 @@ import uuid
 
 MANAGED = "/Library/Application Support/ClaudeCode/managed-settings.json"
 QUESTIONS = ("AskUserQuestion", "ExitPlanMode")
+GRACE = 3  # Seconds for the prompt to come up.
 MAX = 30_000  # The strip draws one check in full, and a drawing has a limit.
 HIDDEN = re.compile(
     "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f"
@@ -92,18 +93,133 @@ def is_locked(tool, tool_input, server="", managed=MANAGED):
         return True  # A list that cannot be read locks everything.
 
 
-def session_name(e):
-    folder = os.path.basename(e.get("cwd", "").rstrip("/")) or "a session"
-    title = ""
-    try:
-        with open(e["transcript_path"], errors="replace") as f:
-            for line in f:
-                if '"custom-title"' in line or '"ai-title"' in line:
-                    row = json.loads(line)
-                    title = row.get("customTitle") or row.get("aiTitle") or title
-    except Exception:
-        pass
-    return visible("%s (%s)" % (title, folder) if title else folder)
+class Session:
+    """What Claude Code records of the session that asks: its name and state.
+
+    `status` is `waiting` exactly while a prompt is on that session's screen.
+    """
+
+    def __init__(self, env):
+        self.path = os.path.expanduser(
+            "~/.claude/sessions/%s.json" % env.get("CLAUDE_PID", "none")
+        )
+
+    def read(self):
+        try:
+            with open(self.path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def waiting_since(self):
+        """Seconds since the epoch, or None while no prompt is up."""
+        now = self.read()
+        if now.get("status") != "waiting":
+            return None
+        return now.get("statusUpdatedAt", 0) / 1000
+
+    def label(self, e):
+        now = self.read()
+        cwd = now.get("cwd") or e.get("cwd", "")
+        folder = os.path.basename(cwd.rstrip("/")) or "a session"
+        name = now.get("name")
+        helper = ", a helper" if e.get("agent_id") else ""
+        return visible(
+            ("%s (%s)" % (name, folder) if name else folder) + helper
+        )
+
+
+def same_input(a, b):
+    """Whether two inputs are one call; a path may be written in full in one."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(same_input(a[k], b[k]) for k in a.keys() & b.keys())
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+    return a == b
+
+
+class Transcript:
+    """Follows the conversation, to see when the call has its result."""
+
+    TAIL = 4_000_000
+
+    def __init__(self, e):
+        self.path = e.get("transcript_path", "")
+        if e.get("agent_id"):
+            self.path = os.path.join(
+                re.sub(r"\.jsonl$", "", self.path),
+                "subagents",
+                "agent-%s.jsonl" % e["agent_id"],
+            )
+        self.tool = e["tool_name"]
+        self.tool_input = e.get("tool_input") or {}
+        self.calls, self.results = set(), set()
+        try:
+            self.at = max(0, os.path.getsize(self.path) - self.TAIL)
+        except OSError:
+            self.at = 0
+        self.follow()
+        self.calls -= self.results  # The same call, made and done earlier.
+
+    def follow(self):
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.at)
+                new = f.read()
+        except OSError:
+            return
+        whole = new.rfind(b"\n") + 1  # A row still being written waits.
+        self.at += whole
+        for line in new[:whole].splitlines():
+            if b'"tool_use' not in line and b'"tool_result' not in line:
+                continue
+            try:
+                content = json.loads(line)["message"]["content"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            for block in content if isinstance(content, list) else ():
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_result":
+                    self.results.add(block.get("tool_use_id"))
+                elif (
+                    block.get("type") == "tool_use"
+                    and block.get("name") == self.tool
+                    and same_input(block.get("input"), self.tool_input)
+                ):
+                    self.calls.add(block.get("id"))
+
+    def is_done(self):
+        self.follow()
+        return bool(self.calls) and self.calls <= self.results
+
+
+def prompt_is_up(session, started, mode):
+    """Waits a moment for the session to show its prompt.
+
+    Claude Code can hold a call until this script ends, with no prompt on any
+    screen: seen with a helper in auto mode. So a check is offered only once its
+    prompt is up, and the script ends otherwise. Outside the default mode, a
+    check that starts while another prompt is up could be such a held call, and
+    is not offered either.
+    """
+    while time.time() - started < GRACE:
+        since = session.waiting_since()
+        if since is not None and (mode == "default" or since >= started - 1):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def sweep(folder):
+    """Removes what a killed script or a late press left behind."""
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if time.time() - os.path.getmtime(path) > 3600:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def has_person(env):
@@ -139,8 +255,13 @@ def decision(answer, ask):
 
 
 def main():
+    started = time.time()
     e = json.load(sys.stdin)
-    if not has_person(os.environ):
+    session = Session(os.environ)
+    transcript = Transcript(e)
+    if not has_person(os.environ) or not prompt_is_up(
+        session, started, e.get("permission_mode")
+    ):
         return
     tool = e["tool_name"]
     tool_input = e.get("tool_input") or {}
@@ -150,7 +271,7 @@ def main():
     ask = {
         "id": str(uuid.uuid4()),
         "sessionId": e["session_id"],
-        "session": session_name(e),
+        "session": session.label(e),
         # The app's own id for this session; empty outside the desktop app.
         "appSession": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""),
         "tool": visible(tool),
@@ -163,6 +284,7 @@ def main():
 
     folder = os.path.expanduser("~/.claude/approvals")
     os.makedirs(folder, mode=0o700, exist_ok=True)
+    sweep(folder)
     ask_path = os.path.join(folder, ask["id"] + ".ask.json")
     answer_path = os.path.join(folder, ask["id"] + ".answer.json")
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -171,35 +293,43 @@ def main():
     parent = os.getppid()
     try:
         write(ask_path, ask)
-        turn = 0
-        while os.getppid() == parent:
-            time.sleep(0.5)
-            turn += 1
-            if turn % 10 == 0:
-                os.utime(ask_path)  # Still waiting.
-            try:
-                with open(answer_path) as f:
-                    found = decision(json.load(f), ask)
-            except (FileNotFoundError, ValueError):
-                continue
-            if found:
-                print(
-                    json.dumps(
-                        {
-                            "hookSpecificOutput": {
-                                "hookEventName": "PermissionRequest",
-                                "decision": found,
-                            }
-                        }
-                    )
-                )
-                return
+        found = wait(ask, ask_path, answer_path, session, transcript, parent)
+        if found:
+            output = {"hookEventName": "PermissionRequest", "decision": found}
+            print(json.dumps({"hookSpecificOutput": output}))
     finally:
         for path in (ask_path, answer_path):
             try:
                 os.remove(path)
             except FileNotFoundError:
                 pass
+
+
+def wait(ask, ask_path, answer_path, session, transcript, parent):
+    """The answer of another session, or None once there is nothing to answer.
+
+    Claude Code does not always stop this script when the prompt is answered
+    (a helper's is left running), so it looks for itself: the session is gone,
+    shows no prompt any more, or has the call's result.
+    """
+    turn = quiet = 0
+    while os.getppid() == parent:
+        time.sleep(0.5)
+        turn += 1
+        try:
+            with open(answer_path) as f:
+                found = decision(json.load(f), ask)
+            if found:
+                return found
+        except (FileNotFoundError, ValueError):
+            pass
+        # Twice in a row, as one prompt can follow another.
+        quiet = quiet + 1 if session.waiting_since() is None else 0
+        if quiet == 2 or transcript.is_done():
+            return None
+        if turn % 10 == 0:
+            os.utime(ask_path)  # Still waiting.
+    return None
 
 
 if __name__ == "__main__":

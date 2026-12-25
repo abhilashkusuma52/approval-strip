@@ -27,6 +27,8 @@ const others = async ($: EngineInterface): Promise<Ask[]> => {
   const root = await folder($)
   if (!(await $.fs.exists(root))) return []
   const me = await $.session.id()
+  // The id above changes with /clear; the app's stays.
+  const app = await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')
   const now = await $.clock.now()
   const found: Ask[] = []
 
@@ -36,7 +38,9 @@ const others = async ($: EngineInterface): Promise<Ask[]> => {
     if (!isWaiting) continue
     try {
       const ask = JSON.parse(await $.fs.read(`${root}/${file.name}`)) as Ask
-      if (ask.sessionId !== me) found.push(ask)
+      const isOwn =
+        ask.sessionId === me || (!!ask.appSession && ask.appSession === app)
+      if (!isOwn) found.push(ask)
     } catch {
       // Answered between the listing and the read.
     }

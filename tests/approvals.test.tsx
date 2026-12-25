@@ -47,7 +47,10 @@ const world = async (
     ran.push(e.argv)
     return { value: { exitCode: 0, stdout: '', stderr: '' } as never }
   })
-  mock.env(on, { HOME: '/home/me' })
+  mock.env(on, {
+    HOME: '/home/me',
+    CLAUDE_CODE_HOST_SESSION_ID: 'local_mine',
+  })
   const clock = mock.clock(on, { now: 100_000 })
   on('session.id', () => ({ value: 'me' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -84,10 +87,12 @@ test('lists other sessions only, and Allow answers the text shown', async ($, on
   const { ui, written } = await world($, on, [
     [ask(), 0],
     [ask({ id: 'mine', sessionId: 'me', text: 'my own' }), 0],
+    [ask({ id: 'cleared', appSession: 'local_mine', text: 'my old id' }), 0],
     [ask({ id: 'old', text: 'stale one' }), 60_000],
   ])
   expect(await ui.find({ type: 'Text', text: /git push/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /my own/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /my old id/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /stale one/ })).toBeUndefined()
 
   await ui.press({ key: 'allow-a1' })
